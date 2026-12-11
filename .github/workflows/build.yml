@@ -1,0 +1,25 @@
+name: Build VST3 bridge
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build
+        shell: pwsh
+        run: ./build.ps1 -Config Release
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: VazModular.vst3
+          path: build/plugin/VST3/
+          if-no-files-found: error

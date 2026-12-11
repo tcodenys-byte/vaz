@@ -1,0 +1,12 @@
+build/
+out/
+.vs/
+*.user
+
+# Never commit the original VAZ Modular files (personal use only)
+*.exe
+*.dll
+*.chm
+*.vzm
+*.vzb
+VazMod*/
