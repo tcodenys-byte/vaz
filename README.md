@@ -29,6 +29,7 @@ This repo contains **only the bridge code**. It does not include any VAZ Modular
 | **VAZ Modular 32-Out** | VAZModularVSTi32Out.dll | MIDI in → 16 stereo buses (1 main + 15 aux) |
 | **VAZ Modular FX** | VAZModularEffect.dll | stereo in + MIDI → stereo out |
 
+* **HiDPI zoom.** On a scaled monitor (125 %, 150 %, 200 % ...), every VAZ element (oscillators, envelopes, filters, knobs, menus, dialogs) is enlarged to your Windows display scale. See [Zoom](#zoom).
 * **Resizable editor.** Drag the plugin window and VAZ's in-place main window follows, showing more or less of the rack. VAZ's own size grip also works: its resize requests (`audioMasterSizeWindow`) are passed on to the DAW. The window size is saved with the project.
 * **State**: the full VAZ bank chunk is saved and restored in the project. If the engine ever fails to start, the stored state is passed back to the DAW unchanged instead of being wiped.
 * **MIDI CC, pitch bend and aftertouch** reach VAZ through VST3 MIDI mapping on all 16 channels, so VAZ's *Learn MIDI* still works.
@@ -45,7 +46,7 @@ This repo contains **only the bridge code**. It does not include any VAZ Modular
 4. Rescan plugins in your DAW.
 5. Recommended: inside VAZ, open **Options → Preferences → Plugin** and set **Embed Main Window = Always**. With "Never", VAZ shows a small splash with a "Show VAZ Modular" button that opens a separate floating window, which still works but isn't embedded.
 
-If VAZ is installed somewhere unusual, create `VazBridge.ini` next to `VazBridge32.exe` in the bundle:
+If VAZ is installed somewhere unusual, create `VazBridge.ini` next to `VazBridge32.exe` in the bundle (or in `%APPDATA%\VazBridge\`):
 
 ```ini
 [VAZ]
@@ -53,6 +54,25 @@ Dir=D:\Synths\VAZ Modular
 ```
 
 Bridge log: `%TEMP%\VazBridge32.log`.
+
+## Zoom
+
+VAZ draws fixed-size bitmaps and can't scale itself. Windows *can* scale it, the same way it enlarges any old program on a high-resolution screen, but only when VAZ's editor is its own top-level window.
+
+So when your DAW draws at native resolution on a scaled monitor, the bridge shows the VAZ editor in a **borderless window glued exactly on top of the plugin area**. It follows the plugin window when you move, resize, minimize or hide it. Windows scales it to your display scale, and mouse input, popup menus and VAZ's dialogs all line up. Resizing the plugin window still shows more or less of the rack, at the zoomed size.
+
+* The zoom factor is your **Windows display scale** for that monitor (*Settings → System → Display → Scale*). To make VAZ bigger or smaller, change it there.
+* If your DAW's own plugin-scaling option is on (e.g. Ableton *Auto-Scale Plug-In Window*, Reaper's *HiDPI: unaware/scaled*, Cubase with *Enable HiDPI* off), the DAW already scales the plugin window, so the bridge leaves it embedded normally. Either way gives the same size.
+
+Settings go in `%APPDATA%\VazBridge\VazBridge.ini` (create it; no admin needed):
+
+```ini
+[Display]
+Zoom=auto        ; auto (default) = scale to Windows display scale, off = 100 % embedded
+Quality=smooth   ; smooth (default) or sharp = GDI scaling, crisper text/lines (Windows 10 1809+)
+```
+
+The DAW must be restarted (or the plugin re-inserted) for changes to take effect.
 
 ## Build
 
@@ -82,7 +102,7 @@ external/vst3sdk     Steinberg VST3 SDK (git submodule, MIT licence)
 ## Limitations and notes
 
 * **Not yet tested in a DAW.** Both halves build cleanly, with matching layouts checked at compile time, but the first real run happens on your machine. If something misbehaves, `%TEMP%\VazBridge32.log` is the first thing to look at.
-* **Resizing shows more rack; it doesn't zoom.** VAZ draws fixed-size bitmaps, so a bigger window shows more of the rack rather than magnifying it. On a high-DPI screen, if the UI looks tiny, the most reliable fix is Windows' compatibility setting *Change high DPI settings → Override → System* on your **DAW**'s exe. That affects the whole DAW.
+* In zoom mode the VAZ editor is a separate (owned) window, so clicking into it makes the DAW's title bar look inactive, and during a fast window drag it can trail by a frame. Set `Zoom=off` to go back to plain embedding at 100 %.
 * VST2 plugins loaded *inside* VAZ through its Plugin modules must be 32-bit, because they run inside the 32-bit bridge.
 * Only 32-bit float processing is supported (all DAWs handle this).
 * Personal, non-distributed use. VAZ Modular © Martin Fay / Software Technology. This repository contains no VAZ code, binaries, patches or skins.

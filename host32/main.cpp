@@ -47,6 +47,8 @@ static std::wstring g_vazDir;
 static std::vector<uint8_t> g_chunkIn;
 static int g_editW, g_editH;
 static bool g_inResize;
+static bool g_overlay;    // editor shown in a DPI-scaled overlay window
+static double g_zoom = 1; // DAW pixels per VAZ pixel
 static FILE* g_log;
 
 static void logf(const char* fmt, ...)
@@ -100,15 +102,16 @@ static std::wstring regDir(HKEY root)
 	return L"";
 }
 
+static std::wstring settingsValue(const wchar_t* section, const wchar_t* key);
+
 static std::wstring findVazDir()
 {
-	// 1. VazBridge.ini next to this exe:  [VAZ] Dir=C:\Program Files (x86)\VAZ Modular
-	std::wstring ini = exeDir() + L"\\VazBridge.ini";
-	wchar_t buf[MAX_PATH] = {};
-	GetPrivateProfileStringW(L"VAZ", L"Dir", L"", buf, MAX_PATH, ini.c_str());
+	// 1. VazBridge.ini (%APPDATA%\VazBridge\ or next to this exe):
+	//    [VAZ] Dir=C:\Program Files (x86)\VAZ Modular
 	std::vector<std::wstring> candidates;
-	if (buf[0])
-		candidates.push_back(buf);
+	std::wstring iniDir = settingsValue(L"VAZ", L"Dir");
+	if (!iniDir.empty())
+		candidates.push_back(iniDir);
 	// 2. Registry written by the original installer (32-bit view => WOW6432Node)
 	candidates.push_back(regDir(HKEY_LOCAL_MACHINE));
 	candidates.push_back(regDir(HKEY_CURRENT_USER));
@@ -175,15 +178,18 @@ static intptr_t VST2CALL audioMaster(AEffect*, int32_t op, int32_t index, intptr
 				return 1;
 			g_editW = index;
 			g_editH = (int)value;
-			if (g_container)
+			if (g_container && !g_overlay)
 			{
+				// Embedded: resize right away. Zoomed overlay: the overlay follows
+				// the plugin view once the DAW has resized it.
 				g_inResize = true;
 				SetWindowPos(g_container, nullptr, 0, 0, g_editW, g_editH,
 				             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
 				g_inResize = false;
 			}
-			g_shm->sizeReqW = g_editW;
-			g_shm->sizeReqH = g_editH;
+			// Report in DAW coordinates (logical VAZ pixels x zoom factor).
+			g_shm->sizeReqW = (int32_t)(g_editW * g_zoom + 0.5);
+			g_shm->sizeReqH = (int32_t)(g_editH * g_zoom + 0.5);
 			InterlockedIncrement((volatile LONG*)&g_shm->sizeReqSeq);
 			return 1;
 		}
@@ -318,6 +324,114 @@ static DWORD WINAPI audioThread(void*)
 }
 
 // ---------------------------------------------------------------------------
+// HiDPI zoom
+//
+// VAZ draws fixed-size bitmaps, so it cannot scale itself. Windows, however,
+// bitmap-scales every *top-level* window of a DPI-unaware process to the
+// monitor's scale factor (150 %, 200 %, ...) and translates all mouse input,
+// menus and dialogs accordingly. A child window inside a DPI-aware DAW gets no
+// such scaling. So when the DAW window is DPI-aware and the monitor is scaled,
+// the editor lives in a borderless, owned top-level "overlay" window that we
+// keep glued exactly on top of the plugin view.
+// ---------------------------------------------------------------------------
+typedef HANDLE DpiCtx;
+static const DpiCtx kCtxUnaware = (DpiCtx)-1;
+static const DpiCtx kCtxPerMonitorV2 = (DpiCtx)-4;
+static const DpiCtx kCtxUnawareGdiScaled = (DpiCtx)-5;
+static DpiCtx(WINAPI* pSetThreadDpiAwarenessContext)(DpiCtx);
+static BOOL(WINAPI* pSetProcessDpiAwarenessContext)(DpiCtx);
+static UINT(WINAPI* pGetDpiForWindow)(HWND);
+
+static const UINT_PTR PLACE_TIMER = 2;
+static HWND g_viewHwnd;
+static RECT g_lastPhys;
+static bool g_overlayShown;
+static HWINEVENTHOOK g_hookLoc, g_hookMin;
+static bool g_zoomAuto = true;   // [Display] Zoom=auto|off
+static bool g_zoomSharp = false; // [Display] Quality=smooth|sharp
+
+static std::wstring settingsValue(const wchar_t* section, const wchar_t* key)
+{
+	// %APPDATA%\VazBridge\VazBridge.ini first (user-writable), then next to the exe.
+	wchar_t buf[MAX_PATH] = {};
+	wchar_t appdata[MAX_PATH] = {};
+	if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH))
+	{
+		std::wstring ini = std::wstring(appdata) + L"\\VazBridge\\VazBridge.ini";
+		GetPrivateProfileStringW(section, key, L"", buf, MAX_PATH, ini.c_str());
+		if (buf[0])
+			return buf;
+	}
+	std::wstring ini = exeDir() + L"\\VazBridge.ini";
+	GetPrivateProfileStringW(section, key, L"", buf, MAX_PATH, ini.c_str());
+	return buf;
+}
+
+static void initDpi()
+{
+	HMODULE u = GetModuleHandleW(L"user32.dll");
+	pSetThreadDpiAwarenessContext =
+	    (DpiCtx(WINAPI*)(DpiCtx))GetProcAddress(u, "SetThreadDpiAwarenessContext");
+	pSetProcessDpiAwarenessContext =
+	    (BOOL(WINAPI*)(DpiCtx))GetProcAddress(u, "SetProcessDpiAwarenessContext");
+	pGetDpiForWindow = (UINT(WINAPI*)(HWND))GetProcAddress(u, "GetDpiForWindow");
+
+	std::wstring z = settingsValue(L"Display", L"Zoom");
+	std::wstring q = settingsValue(L"Display", L"Quality");
+	g_zoomAuto = !(z == L"off" || z == L"0" || z == L"no");
+	g_zoomSharp = (q == L"sharp");
+
+	// The whole bridge process is DPI-unaware so Windows scales VAZ and all of
+	// its dialogs. "sharp" uses GDI scaling (crisper text and lines).
+	if (pSetProcessDpiAwarenessContext)
+	{
+		if (!(g_zoomSharp && pSetProcessDpiAwarenessContext(kCtxUnawareGdiScaled)))
+			pSetProcessDpiAwarenessContext(kCtxUnaware);
+	}
+	logf("display: zoom=%s quality=%s dpiApi=%s", g_zoomAuto ? "auto" : "off",
+	     g_zoomSharp ? "sharp" : "smooth", pSetThreadDpiAwarenessContext ? "yes" : "no");
+}
+
+// Move/size the overlay to cover the plugin view exactly (physical pixels).
+static void updateOverlay()
+{
+	if (!g_overlay || !g_container)
+		return;
+	bool visible = g_viewHwnd && IsWindow(g_viewHwnd) && IsWindowVisible(g_viewHwnd) &&
+	               !IsIconic(GetAncestor(g_viewHwnd, GA_ROOT));
+	if (!visible)
+	{
+		if (g_overlayShown)
+		{
+			ShowWindow(g_container, SW_HIDE);
+			g_overlayShown = false;
+		}
+		return;
+	}
+	DpiCtx old = pSetThreadDpiAwarenessContext(kCtxPerMonitorV2);
+	RECT r;
+	GetWindowRect(g_viewHwnd, &r);
+	if (!g_overlayShown || memcmp(&r, &g_lastPhys, sizeof r) != 0)
+	{
+		g_lastPhys = r;
+		SetWindowPos(g_container, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+		             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+		g_overlayShown = true;
+	}
+	pSetThreadDpiAwarenessContext(old);
+}
+
+static void CALLBACK winEventProc(HWINEVENTHOOK, DWORD event, HWND, LONG idObject, LONG, DWORD,
+                                  DWORD)
+{
+	// Ignore caret/cursor movement; react to window moves, sizes, show/hide, minimize.
+	if (idObject != OBJID_WINDOW && event != EVENT_SYSTEM_MINIMIZESTART &&
+	    event != EVENT_SYSTEM_MINIMIZEEND)
+		return;
+	updateOverlay();
+}
+
+// ---------------------------------------------------------------------------
 // Editor container
 // ---------------------------------------------------------------------------
 static void fitEditorChildren(HWND container, int w, int h)
@@ -334,6 +448,11 @@ static LRESULT CALLBACK containerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		{
 			bool was = g_inResize;
 			g_inResize = true;
+			if (g_overlay)
+			{
+				g_editW = LOWORD(lp);
+				g_editH = HIWORD(lp);
+			}
 			fitEditorChildren(hwnd, LOWORD(lp), HIWORD(lp));
 			g_inResize = was;
 			return 0;
@@ -341,6 +460,8 @@ static LRESULT CALLBACK containerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		case WM_TIMER:
 			if (wp == IDLE_TIMER && g_eff)
 				g_eff->dispatcher(g_eff, effEditIdle, 0, 0, nullptr, 0.f);
+			else if (wp == PLACE_TIMER)
+				updateOverlay(); // safety net in case a move event was missed
 			return 0;
 		case WM_ERASEBKGND:
 		{
@@ -359,12 +480,37 @@ static bool editorOpen(HWND parent, int& w, int& h)
 		return false;
 	if (g_container)
 		return false;
-	g_container = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"VazBridgeContainer", L"VAZ Modular",
-	                              WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0,
-	                              640, 480, parent, nullptr, g_inst, nullptr);
+
+	g_viewHwnd = parent;
+	g_overlay = false;
+	g_zoom = 1.0;
+	UINT viewDpi = pGetDpiForWindow ? pGetDpiForWindow(parent) : 96;
+	// A DPI-unaware DAW window is already scaled by Windows (child included),
+	// so only zoom when the DAW draws at native resolution on a scaled monitor.
+	if (g_zoomAuto && pSetThreadDpiAwarenessContext && viewDpi > 96)
+	{
+		g_overlay = true;
+		g_zoom = viewDpi / 96.0;
+	}
+
+	if (g_overlay)
+	{
+		HWND owner = GetAncestor(parent, GA_ROOT);
+		g_container = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOPARENTNOTIFY, L"VazBridgeContainer",
+		                              L"VAZ Modular", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 800, 600,
+		                              owner, nullptr, g_inst, nullptr);
+	}
+	else
+	{
+		g_container = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"VazBridgeContainer", L"VAZ Modular",
+		                              WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0,
+		                              0, 640, 480, parent, nullptr, g_inst, nullptr);
+	}
 	if (!g_container)
 	{
 		logf("CreateWindowEx(container) failed: %lu", GetLastError());
+		g_overlay = false;
+		g_zoom = 1.0;
 		return false;
 	}
 	ERect* r = nullptr;
@@ -400,7 +546,25 @@ static bool editorOpen(HWND parent, int& w, int& h)
 	SetWindowPos(g_container, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
 	g_inResize = false;
 	SetTimer(g_container, IDLE_TIMER, 25, nullptr);
-	logf("editor open %dx%d", w, h);
+
+	if (g_overlay)
+	{
+		DWORD pid = 0;
+		GetWindowThreadProcessId(parent, &pid);
+		g_hookLoc = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+		                            winEventProc, pid, 0, WINEVENT_OUTOFCONTEXT);
+		g_hookMin = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+		                            winEventProc, pid, 0, WINEVENT_OUTOFCONTEXT);
+		SetTimer(g_container, PLACE_TIMER, 100, nullptr);
+		g_overlayShown = false;
+		updateOverlay();
+	}
+
+	// Tell the plugin the size in DAW coordinates.
+	w = (int)(w * g_zoom + 0.5);
+	h = (int)(h * g_zoom + 0.5);
+	logf("editor open %dx%d (logical %dx%d) zoom=%.2f overlay=%d viewDpi=%u", w, h, g_editW,
+	     g_editH, g_zoom, g_overlay ? 1 : 0, viewDpi);
 	return true;
 }
 
@@ -408,17 +572,33 @@ static void editorClose()
 {
 	if (!g_container)
 		return;
+	if (g_hookLoc)
+		UnhookWinEvent(g_hookLoc);
+	if (g_hookMin)
+		UnhookWinEvent(g_hookMin);
+	g_hookLoc = g_hookMin = nullptr;
 	KillTimer(g_container, IDLE_TIMER);
+	KillTimer(g_container, PLACE_TIMER);
 	if (g_eff)
 		g_eff->dispatcher(g_eff, effEditClose, 0, 0, nullptr, 0.f);
 	DestroyWindow(g_container);
 	g_container = nullptr;
+	g_viewHwnd = nullptr;
+	g_overlay = false;
+	g_overlayShown = false;
+	g_zoom = 1.0;
 }
 
+// w/h are in DAW coordinates.
 static void editorResize(int w, int h)
 {
 	if (!g_container || w <= 0 || h <= 0)
 		return;
+	if (g_overlay)
+	{
+		updateOverlay(); // the plugin view has already been resized; follow it
+		return;
+	}
 	g_editW = w;
 	g_editH = h;
 	g_inResize = true;
@@ -727,6 +907,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 	}
 	g_parent = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
 
+	initDpi();
 	InitializeCriticalSection(&g_procLock);
 	OleInitialize(nullptr); // VAZ uses OLE drag & drop / COM
 
