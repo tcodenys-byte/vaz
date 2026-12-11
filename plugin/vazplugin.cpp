@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <vector>
+#include <string>
 
 namespace VazBridge {
 
@@ -25,7 +26,35 @@ struct PendingEvent
 	uint8 bytes[3];
 };
 
-VazPlugin::VazPlugin (int mode) : pluginMode (mode) {}
+// %APPDATA%\VazBridge\VazBridge.ini  [Display] ZoomPercent=150
+static std::wstring settingsPath (bool create)
+{
+	wchar_t appdata[MAX_PATH] = {};
+	if (!GetEnvironmentVariableW (L"APPDATA", appdata, MAX_PATH))
+		return L"";
+	std::wstring dir = std::wstring (appdata) + L"\\VazBridge";
+	if (create)
+		CreateDirectoryW (dir.c_str (), nullptr);
+	return dir + L"\\VazBridge.ini";
+}
+
+static int clampZoom (int z) { return std::max (100, std::min (400, z)); }
+
+VazPlugin::VazPlugin (int mode) : pluginMode (mode)
+{
+	std::wstring ini = settingsPath (false);
+	if (!ini.empty ())
+		zoomPercent = clampZoom ((int)GetPrivateProfileIntW (L"Display", L"ZoomPercent", 100, ini.c_str ()));
+}
+
+void VazPlugin::setZoom (int z)
+{
+	zoomPercent = clampZoom (z);
+	std::wstring ini = settingsPath (true);
+	if (!ini.empty ())
+		WritePrivateProfileStringW (L"Display", L"ZoomPercent", std::to_wstring (zoomPercent).c_str (),
+		                            ini.c_str ());
+}
 VazPlugin::~VazPlugin () = default;
 
 FUnknown* VazPlugin::createInstrument (void*)
@@ -465,6 +494,7 @@ tresult PLUGIN_API VazPlugin::getState (IBStream* state)
 	s.writeInt32 ((int32)blob.size ());
 	if (!blob.empty ())
 		state->write (blob.data (), (int32)blob.size (), nullptr);
+	s.writeInt32 (zoomPercent); // appended in v1.1; older readers ignore it
 	return kResultOk;
 }
 
@@ -498,6 +528,9 @@ tresult PLUGIN_API VazPlugin::setState (IBStream* state)
 		if (got != size)
 			return kResultFalse;
 	}
+	int32 savedZoom = 0;
+	if (s.readInt32 (savedZoom) && savedZoom >= 100 && savedZoom <= 400)
+		zoomPercent = savedZoom;
 	lastKind = kind;
 	lastBlob = blob;
 	if (!client.ok ())

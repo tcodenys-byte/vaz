@@ -19,6 +19,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -432,6 +433,239 @@ static void CALLBACK winEventProc(HWINEVENTHOOK, DWORD event, HWND, LONG idObjec
 }
 
 // ---------------------------------------------------------------------------
+// Custom zoom (any factor, independent of the Windows display scale)
+//
+// The VAZ editor lives in an invisible-to-the-user top-level window placed
+// beyond the edge of the desktop. The plugin draws a live, GPU-scaled copy of
+// it (DWM thumbnail) into the DAW and forwards mouse/keyboard input here with
+// coordinates divided by the zoom. Because VAZ also asks Windows where the
+// cursor is and where to put popup menus, the few user32 functions it uses for
+// that are redirected (import-table patch in VazModCore.dll) so that VAZ sees
+// a cursor that matches the forwarded input, and its menus/dialogs/hints
+// appear over the zoomed editor instead of off-screen.
+// ---------------------------------------------------------------------------
+static bool g_offscreen;       // editor is in custom-zoom (off-screen) mode
+static double g_customZoom = 1;
+static POINT g_fakeCursor;     // VAZ-space screen position of the forwarded cursor
+static bool g_mouseInView;
+static HWND g_lastMouseTarget;
+static HWINEVENTHOOK g_hookOwnShow;
+
+static BOOL(WINAPI* realGetCursorPos)(LPPOINT) = GetCursorPos;
+static DWORD(WINAPI* realGetMessagePos)() = GetMessagePos;
+static BOOL(WINAPI* realTrackPopupMenu)(HMENU, UINT, int, int, int, HWND, const RECT*) = TrackPopupMenu;
+static HWND(WINAPI* realWindowFromPoint)(POINT) = WindowFromPoint;
+
+// Mouse capture taken by VAZ as a result of forwarded input: either a control
+// inside the editor, or an invisible helper window (VCL drag & drop creates
+// one). Captures by visible dialogs are real user input and are left alone.
+static bool captureInEditor()
+{
+	HWND c = GetCapture();
+	if (!c || !g_container)
+		return false;
+	return c == g_container || IsChild(g_container, c) || !IsWindowVisible(c);
+}
+
+static bool zoomInputActive()
+{
+	return g_offscreen && g_container && (g_mouseInView || captureInEditor());
+}
+
+static RECT containerScreenRect()
+{
+	RECT r = {};
+	GetWindowRect(g_container, &r);
+	return r;
+}
+
+// VAZ-space screen point (inside the off-screen editor) -> real screen point
+// over the zoomed copy in the DAW.
+static bool vazToReal(POINT& p, int margin = 0)
+{
+	if (!g_offscreen || !g_container || !g_viewHwnd)
+		return false;
+	RECT cr = containerScreenRect();
+	InflateRect(&cr, margin, margin);
+	if (!PtInRect(&cr, p))
+		return false;
+	POINT origin = {0, 0};
+	ClientToScreen(g_container, &origin);
+	RECT vr;
+	GetWindowRect(g_viewHwnd, &vr);
+	p.x = vr.left + (LONG)((p.x - origin.x) * g_customZoom);
+	p.y = vr.top + (LONG)((p.y - origin.y) * g_customZoom);
+	return true;
+}
+
+static HWND deepestChildAt(HWND root, POINT clientPt)
+{
+	HWND w = root;
+	POINT cp = clientPt;
+	for (int depth = 0; depth < 32; ++depth)
+	{
+		HWND c = ChildWindowFromPointEx(w, cp, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+		if (!c || c == w)
+			break;
+		MapWindowPoints(w, c, &cp, 1);
+		w = c;
+	}
+	return w;
+}
+
+static BOOL WINAPI hookGetCursorPos(LPPOINT p)
+{
+	BOOL r = realGetCursorPos(p);
+	if (r && p && zoomInputActive())
+		*p = g_fakeCursor;
+	return r;
+}
+
+static DWORD WINAPI hookGetMessagePos()
+{
+	if (zoomInputActive())
+		return MAKELONG((SHORT)g_fakeCursor.x, (SHORT)g_fakeCursor.y);
+	return realGetMessagePos();
+}
+
+static BOOL WINAPI hookTrackPopupMenu(HMENU m, UINT f, int x, int y, int r, HWND w, const RECT* rc)
+{
+	POINT p = {x, y};
+	if (vazToReal(p, 4000))
+	{
+		x = p.x;
+		y = p.y;
+	}
+	return realTrackPopupMenu(m, f, x, y, r, w, rc);
+}
+
+static HWND WINAPI hookWindowFromPoint(POINT p)
+{
+	// Points inside the off-screen editor resolve to VAZ's own controls.
+	if (g_offscreen && g_container)
+	{
+		RECT cr = containerScreenRect();
+		if (PtInRect(&cr, p))
+		{
+			POINT cp = p;
+			ScreenToClient(g_container, &cp);
+			return deepestChildAt(g_container, cp);
+		}
+	}
+	return realWindowFromPoint(p);
+}
+
+// Replace every import of user32!name in 'mod' with 'repl'. Delphi's linker
+// often omits the import name table, so entries are also matched by address.
+static int patchImport(HMODULE mod, const char* name, void* repl)
+{
+	if (!mod)
+		return 0;
+	BYTE* base = (BYTE*)mod;
+	auto dos = (IMAGE_DOS_HEADER*)base;
+	auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+	auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	if (!dir.VirtualAddress)
+		return 0;
+	void* target = (void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), name);
+	int count = 0;
+	for (auto imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); imp->Name; ++imp)
+	{
+		if (_stricmp((const char*)(base + imp->Name), "user32.dll") != 0)
+			continue;
+		auto thunk = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+		auto names = imp->OriginalFirstThunk ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : nullptr;
+		for (int i = 0; thunk[i].u1.Function; ++i)
+		{
+			bool match = (void*)thunk[i].u1.Function == target;
+			if (!match && names && !(names[i].u1.Ordinal & IMAGE_ORDINAL_FLAG))
+			{
+				auto ibn = (IMAGE_IMPORT_BY_NAME*)(base + names[i].u1.AddressOfData);
+				match = strcmp((const char*)ibn->Name, name) == 0;
+			}
+			if (!match)
+				continue;
+			DWORD old;
+			if (VirtualProtect(&thunk[i].u1.Function, sizeof(void*), PAGE_READWRITE, &old))
+			{
+				thunk[i].u1.Function = (ULONG_PTR)repl;
+				VirtualProtect(&thunk[i].u1.Function, sizeof(void*), old, &old);
+				++count;
+			}
+		}
+	}
+	return count;
+}
+
+static void installZoomHooks(HMODULE core)
+{
+	int n = 0;
+	n += patchImport(core, "GetCursorPos", (void*)hookGetCursorPos);
+	n += patchImport(core, "GetMessagePos", (void*)hookGetMessagePos);
+	n += patchImport(core, "TrackPopupMenu", (void*)hookTrackPopupMenu);
+	n += patchImport(core, "WindowFromPoint", (void*)hookWindowFromPoint);
+	logf("zoom hooks installed: %d import entries", n);
+}
+
+// A VAZ dialog, hint or popup that opens over the off-screen editor is moved
+// onto the screen: hints/small popups follow the zoom mapping, larger windows
+// are centred over the plugin view.
+static void CALLBACK ownShowProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD)
+{
+	if (idObject != OBJID_WINDOW || !g_offscreen || !g_container || hwnd == g_container)
+		return;
+	if (GetAncestor(hwnd, GA_ROOT) != hwnd)
+		return;
+	RECT r;
+	if (!GetWindowRect(hwnd, &r))
+		return;
+	if (MonitorFromRect(&r, MONITOR_DEFAULTTONULL))
+		return; // already (partly) on a screen
+	int w = r.right - r.left, h = r.bottom - r.top;
+	POINT p = {r.left, r.top};
+	RECT vr;
+	GetWindowRect(g_viewHwnd, &vr);
+	if (w > 320 || h > 160 || !vazToReal(p, 4000))
+	{
+		p.x = (vr.left + vr.right) / 2 - w / 2;
+		p.y = (vr.top + vr.bottom) / 2 - h / 2;
+	}
+	MONITORINFO mi = {sizeof(mi)};
+	if (GetMonitorInfoW(MonitorFromRect(&vr, MONITOR_DEFAULTTONEAREST), &mi))
+	{
+		p.x = std::max(mi.rcWork.left, std::min(p.x, mi.rcWork.right - w));
+		p.y = std::max(mi.rcWork.top, std::min(p.y, mi.rcWork.bottom - h));
+	}
+	SetWindowPos(hwnd, nullptr, p.x, p.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void forwardMouse(HWND container, UINT msg, WPARAM keys, POINT pt)
+{
+	POINT scr = pt;
+	ClientToScreen(container, &scr);
+	g_fakeCursor = scr;
+	g_mouseInView = true;
+	HWND target = captureInEditor() ? GetCapture() : deepestChildAt(container, pt);
+	if (g_lastMouseTarget && g_lastMouseTarget != target && IsWindow(g_lastMouseTarget))
+		SendMessageW(g_lastMouseTarget, WM_MOUSELEAVE, 0, 0);
+	g_lastMouseTarget = target;
+	POINT tp = scr;
+	ScreenToClient(target, &tp);
+	if (msg == WM_MOUSEMOVE)
+		SendMessageW(target, WM_SETCURSOR, (WPARAM)target, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+	SendMessageW(target, msg, keys, MAKELPARAM((SHORT)tp.x, (SHORT)tp.y));
+}
+
+static HWND keyTarget()
+{
+	HWND f = GetFocus();
+	if (f && (f == g_container || IsChild(g_container, f)))
+		return f;
+	HWND c = GetWindow(g_container, GW_CHILD);
+	return c ? c : g_container;
+}
+
+// ---------------------------------------------------------------------------
 // Editor container
 // ---------------------------------------------------------------------------
 static void fitEditorChildren(HWND container, int w, int h)
@@ -457,6 +691,28 @@ static LRESULT CALLBACK containerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			g_inResize = was;
 			return 0;
 		}
+		case VB_WM_MOUSE:
+			forwardMouse(hwnd, LOWORD(wp), HIWORD(wp), POINT{(SHORT)LOWORD(lp), (SHORT)HIWORD(lp)});
+			return 0;
+		case VB_WM_WHEEL:
+		{
+			POINT pt = {(SHORT)LOWORD(lp), (SHORT)HIWORD(lp)};
+			POINT scr = pt;
+			ClientToScreen(hwnd, &scr);
+			g_fakeCursor = scr;
+			HWND target = deepestChildAt(hwnd, pt);
+			SendMessageW(target, WM_MOUSEWHEEL, wp, MAKELPARAM((SHORT)scr.x, (SHORT)scr.y));
+			return 0;
+		}
+		case VB_WM_LEAVE:
+			g_mouseInView = false;
+			if (g_lastMouseTarget && IsWindow(g_lastMouseTarget))
+				SendMessageW(g_lastMouseTarget, WM_MOUSELEAVE, 0, 0);
+			g_lastMouseTarget = nullptr;
+			return 0;
+		case VB_WM_KEYDOWN: PostMessageW(keyTarget(), WM_KEYDOWN, wp, lp); return 0;
+		case VB_WM_KEYUP: PostMessageW(keyTarget(), WM_KEYUP, wp, lp); return 0;
+		case VB_WM_CHAR: PostMessageW(keyTarget(), WM_CHAR, wp, lp); return 0;
 		case WM_TIMER:
 			if (wp == IDLE_TIMER && g_eff)
 				g_eff->dispatcher(g_eff, effEditIdle, 0, 0, nullptr, 0.f);
@@ -474,7 +730,7 @@ static LRESULT CALLBACK containerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static bool editorOpen(HWND parent, int& w, int& h)
+static bool editorOpen(HWND parent, int zoomPercent, int& w, int& h)
 {
 	if (!g_eff || !(g_eff->flags & effFlagsHasEditor))
 		return false;
@@ -484,16 +740,34 @@ static bool editorOpen(HWND parent, int& w, int& h)
 	g_viewHwnd = parent;
 	g_overlay = false;
 	g_zoom = 1.0;
+	g_offscreen = zoomPercent > 100;
+	g_customZoom = g_offscreen ? zoomPercent / 100.0 : 1.0;
+	g_mouseInView = false;
+	g_lastMouseTarget = nullptr;
 	UINT viewDpi = pGetDpiForWindow ? pGetDpiForWindow(parent) : 96;
 	// A DPI-unaware DAW window is already scaled by Windows (child included),
 	// so only zoom when the DAW draws at native resolution on a scaled monitor.
-	if (g_zoomAuto && pSetThreadDpiAwarenessContext && viewDpi > 96)
+	if (!g_offscreen && g_zoomAuto && pSetThreadDpiAwarenessContext && viewDpi > 96)
 	{
 		g_overlay = true;
 		g_zoom = viewDpi / 96.0;
 	}
 
-	if (g_overlay)
+	if (g_offscreen)
+	{
+		// Beyond the right edge of the whole virtual desktop: never visible,
+		// still rendered by DWM so the plugin can show a scaled live copy.
+		int x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 64;
+		int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+		g_container = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
+		                              L"VazBridgeContainer", L"VAZ Modular (zoom source)",
+		                              WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN, x, y, 800, 600, nullptr,
+		                              nullptr, g_inst, nullptr);
+		if (g_container && !g_hookOwnShow)
+			g_hookOwnShow = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, ownShowProc,
+			                                GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+	}
+	else if (g_overlay)
 	{
 		HWND owner = GetAncestor(parent, GA_ROOT);
 		g_container = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOPARENTNOTIFY, L"VazBridgeContainer",
@@ -510,6 +784,7 @@ static bool editorOpen(HWND parent, int& w, int& h)
 	{
 		logf("CreateWindowEx(container) failed: %lu", GetLastError());
 		g_overlay = false;
+		g_offscreen = false;
 		g_zoom = 1.0;
 		return false;
 	}
@@ -563,8 +838,8 @@ static bool editorOpen(HWND parent, int& w, int& h)
 	// Tell the plugin the size in DAW coordinates.
 	w = (int)(w * g_zoom + 0.5);
 	h = (int)(h * g_zoom + 0.5);
-	logf("editor open %dx%d (logical %dx%d) zoom=%.2f overlay=%d viewDpi=%u", w, h, g_editW,
-	     g_editH, g_zoom, g_overlay ? 1 : 0, viewDpi);
+	logf("editor open %dx%d (logical %dx%d) zoom=%.2f overlay=%d customZoom=%.2f viewDpi=%u", w, h,
+	     g_editW, g_editH, g_zoom, g_overlay ? 1 : 0, g_offscreen ? g_customZoom : 1.0, viewDpi);
 	return true;
 }
 
@@ -583,10 +858,17 @@ static void editorClose()
 		g_eff->dispatcher(g_eff, effEditClose, 0, 0, nullptr, 0.f);
 	DestroyWindow(g_container);
 	g_container = nullptr;
+	if (g_hookOwnShow)
+		UnhookWinEvent(g_hookOwnShow);
+	g_hookOwnShow = nullptr;
 	g_viewHwnd = nullptr;
 	g_overlay = false;
 	g_overlayShown = false;
+	g_offscreen = false;
+	g_mouseInView = false;
+	g_lastMouseTarget = nullptr;
 	g_zoom = 1.0;
+	g_customZoom = 1.0;
 }
 
 // w/h are in DAW coordinates.
@@ -631,6 +913,7 @@ static bool openPlugin(int mode)
 		fail(msg);
 		return false;
 	}
+	installZoomHooks(g_core);
 	auto create = (CreateVAZModVSTProc)GetProcAddress(g_core, "CreateVAZModVST");
 	if (!create)
 	{
@@ -765,7 +1048,8 @@ static void handleCommand()
 		case VB_OP_EDIT_OPEN:
 		{
 			int w = 0, h = 0;
-			c.result = editorOpen((HWND)(uintptr_t)c.a, w, h) ? 1 : 0;
+			c.result = editorOpen((HWND)(uintptr_t)c.a, (int)c.b, w, h) ? 1 : 0;
+			c.a = (int64_t)(uintptr_t)g_container;
 			c.b = w;
 			c.c = h;
 			break;
@@ -777,6 +1061,11 @@ static void handleCommand()
 		case VB_OP_EDIT_RESIZE:
 			editorResize((int)c.b, (int)c.c);
 			c.result = 1;
+			break;
+		case VB_OP_SET_ZOOM:
+			if (g_offscreen && c.b > 100)
+				g_customZoom = c.b / 100.0;
+			c.result = g_offscreen ? 1 : 0;
 			break;
 		case VB_OP_SET_PROGRAM:
 			if (!e)

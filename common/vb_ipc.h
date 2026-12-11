@@ -87,13 +87,27 @@ enum VBOp
 	VB_OP_SET_CHUNK,     // a = 0 bank / 1 program, data, dataSize
 	VB_OP_PARAM_INFO,    // a = index -> text (name), text2 (label), d = value
 	VB_OP_PARAM_DISPLAY, // a = index -> text
-	VB_OP_EDIT_OPEN,     // a = parent HWND -> b = width, c = height
+	VB_OP_EDIT_OPEN,     // a = parent HWND, b = zoom % (100 = embedded) -> a = editor HWND, b = width, c = height
 	VB_OP_EDIT_CLOSE,
 	VB_OP_EDIT_RESIZE,   // b = width, c = height
 	VB_OP_SET_PROGRAM,   // a = index
 	VB_OP_GET_PROGRAM,   // -> a
 	VB_OP_PROGRAM_NAME,  // a = index -> text
 	VB_OP_QUIT,
+	VB_OP_SET_ZOOM, // b = zoom percent (custom-zoom editor only)
+};
+
+// Custom zoom: the plugin forwards mouse/keyboard input to the bridge's
+// off-screen editor window with these posted messages (WM_APP + n).
+// Mouse coordinates are already divided by the zoom (VAZ client pixels).
+enum VBInputMsg
+{
+	VB_WM_MOUSE = 0x8000 + 10,   // wParam = MAKEWPARAM(msg, keys), lParam = MAKELPARAM(x, y)
+	VB_WM_WHEEL = 0x8000 + 11,   // wParam = MAKEWPARAM(keys, delta), lParam = MAKELPARAM(x, y)
+	VB_WM_LEAVE = 0x8000 + 12,   // mouse left the editor area
+	VB_WM_KEYDOWN = 0x8000 + 13, // wParam/lParam as in the original key message
+	VB_WM_KEYUP = 0x8000 + 14,
+	VB_WM_CHAR = 0x8000 + 15,
 };
 
 struct VBCmd

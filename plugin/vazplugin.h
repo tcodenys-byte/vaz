@@ -63,6 +63,8 @@ public:
 	void setEditorSize (int32 w, int32 h) { editorW = w; editorH = h; }
 	bool hasStoredEditorSize () const { return editorSizeStored; }
 	void markEditorSizeStored () { editorSizeStored = true; }
+	int getZoom () const { return zoomPercent; }
+	void setZoom (int z); // also remembered as the default for new instances
 
 private:
 	void refreshParamsFromBridge ();
@@ -76,6 +78,7 @@ private:
 	int32 editorW = 1024, editorH = 720;
 	bool editorSizeStored = false;
 	bool wasPlaying = false;
+	int zoomPercent = 100;
 	int32 lastKind = 0;            // state last handed to us by the host
 	std::vector<uint8_t> lastBlob; // (returned unchanged if the engine is down)
 };
